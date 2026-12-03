@@ -1,112 +1,49 @@
 # 3D Gaussian Splatting from scratch with NVIDIA Warp
 
-I wrote two scripts that use the same renderer. `python render.py` draws three Gaussians side by side and saves `example_render.png`. `python train.py` uses that renderer to fit the Lego scene from photographs. The trainer starts with random 3D points, picks a camera, and adjusts the points to reduce the error between the render and that camera’s photo. [Repository and setup](https://github.com/guoriyue/3dgs-warp-scratch) · [Three-point demo](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/render.py#L85-L137) · [Training loop](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/train.py#L920-L979)
+I wrote a renderer and a trainer in NVIDIA Warp. The renderer takes a scene made of Gaussians and draws it from one camera’s point of view. You can picture each Gaussian as a small, translucent ellipsoid with a color. The repo has a demo that draws just three of them. The Lego example uses the same renderer, but starts with thousands of randomly placed Gaussians and adjusts them to match photos taken from known camera positions. [Project repository](https://github.com/guoriyue/3dgs-warp-scratch)
 
 <figure>
-<img src="https://guoriyue.github.io/projects/gaussian-splatting.gif" alt="The Lego scene coming into focus as its Gaussians are trained" loading="lazy" />
-<figcaption>Training on the Lego scene.</figcaption>
+<img src="https://guoriyue.github.io/projects/gaussian-splatting.gif" alt="The Lego scene coming into focus during training" loading="lazy" />
+<figcaption>The Lego scene as the trainer adjusts the Gaussians.</figcaption>
 </figure>
 
-Start reading `forward.py` at `render_gaussians`. That Python function launches the Warp kernels and passes arrays between them. The first kernel assigns a thread to each **Gaussian**. The last rendering kernel assigns a thread to each **pixel**. The prefix sum and sort in between build the list of Gaussians each pixel needs. [Kernel launches in forward.py](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L717-L863)
+## From a Gaussian to a patch of pixels
 
-## What one Gaussian writes
+Seen through a camera, a Gaussian makes a soft elliptical patch on the image. Its color shows most strongly at the center and fades toward the edges. The first GPU kernel gives each Gaussian its own thread. Each thread works out where its patch lands, how wide it is, and how far its center is from the camera. At this point, several threads can know that their patches cover the same pixel. We still have to decide how much of each color that pixel will show. [Projection in the renderer](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L243-L382)
 
-A Gaussian stores a 3D center, three scales, a rotation, an opacity, and color coefficients. In `wp_preprocess`, thread `i` projects center `i` to a pixel coordinate and saves its camera-space depth. It also projects the 3D shape to an ellipse. The inverse of that ellipse’s covariance, called the *conic* in the code, tells us how quickly opacity falls off as we move away from the center. The thread evaluates the color coefficients once for this viewing direction. Every pixel that sees this Gaussian can reuse that RGB value. [Projection and color in wp_preprocess](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L243-L382)
-
-I ran a small scene through the renderer to see the arrays it produces. The image is 32 × 16 pixels, so it has two 16 × 16 tiles side by side. Both Gaussians project to pixel `(20, 8)` in the right tile. The red one is wide enough to reach across the tile boundary at `x = 16`.
-
-| Gaussian ID | Color | Depth | Screen radius | Tiles in its bounding box |
-|---|---|---:|---:|---|
-| 0 | Blue | 4 | 3 pixels | 1 |
-| 1 | Red | 2 | 7 pixels | 0 and 1 |
+I rendered a tiny image to make that overlap easy to follow. It is 32 pixels wide and 16 high, so it fits exactly two of the renderer’s 16 × 16 tiles. A red Gaussian sits in front of a blue one. Both centers land on the same pixel in the right tile. Blue’s patch fits entirely on the right. Red’s is wide enough to reach the left tile too. Once we know that, every pixel on the left can skip blue.
 
 ## Why the prefix sum comes before the sort
 
-Blue needs one entry in the tile list. Red needs two. To write in parallel, the two threads first need to know which slots they own.
+The renderer needs a list with one entry for every tile a Gaussian reaches. In our example, blue needs one entry and red needs two. If both threads start writing at the beginning of the list, one will overwrite the other.
 
-`wp_preprocess` writes the counts `tiles_touched = [1, 2]`. Their **inclusive prefix sum** is `point_offsets = [1, 3]`. Each number is the end of a Gaussian’s slice. Blue writes slot 0. Red starts at blue’s end and writes slots 1 and 2. The last offset, 3, tells Python how many entries to allocate.
-
-The scan itself is serial in this repo. `wp_prefix_sum` launches with `dim=1`, and one thread walks the counts. A parallel scan could split the counts into chunks, scan each chunk independently, then add the total of all earlier chunks to each result. Here, Python reads the last offset with `.item()` before allocating the arrays. Then `wp_duplicate_with_keys` launches one thread per Gaussian. Each thread fills its own slice with a key and a Gaussian ID for every tile it touches. The two red entries both refer to the same parameters. [Prefix-sum loop](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/utils/wp_utils.py#L46-L60) · [Allocation and launch](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L753-L788)
+A **prefix sum** gives each thread a place to start. Take the Gaussians in input order, blue then red, and keep a running total. After blue the total is one. After red it is three. Now we know the whole list needs three slots. Blue gets the first slot. Red skips that one and gets the next two. In this repo a single thread computes the running totals. Once the slots are assigned, the Gaussian threads can fill them in parallel. [Prefix sum](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/utils/wp_utils.py#L46-L60) · [Writing the tile entries](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L527-L558)
 
 ## One sort builds both tile lists
 
-Each key is a 64-bit integer. The upper 32 bits hold the tile ID. The lower 32 bits hold the bit pattern of the Gaussian center’s depth. The visible centers have positive depths, so their float bit patterns sort in the same order as the depths. Sorting the whole array once groups entries by tile and puts the nearest Gaussian first within each group.
+The list now reads blue for the right tile, red for the left, and red for the right. A pixel needs them grouped by tile, with the closest Gaussian first. The renderer gives each entry a number that encodes both its tile and its depth. The tile occupies the high bits, so it decides which group the entry belongs to. Within that group, a smaller depth puts a nearer Gaussian first. [How the keys are built](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L544-L557)
 
-| Slot | Before sort · (tile, depth) → ID | After sort · (tile, depth) → ID |
-|---:|---|---|
-| 0 | (1, 4) → blue | (0, 2) → red |
-| 1 | (0, 2) → red | (1, 2) → red |
-| 2 | (1, 2) → red | (1, 4) → blue |
+Warp sorts these numbers on the GPU with a **radix sort**. Think of sorting numbers by their ones digit, then by their tens digit. On the second pass you keep the order within each bucket, so numbers with the same tens digit are already in ones-digit order. The GPU does this with groups of bits. Threads count how many entries belong in each bucket, which tells them where each bucket starts. Then they can move many entries at once. [Warp’s CUDA sort](https://github.com/NVIDIA/warp/blob/v1.7.0/warp/native/sort.cu#L80-L106)
 
-`wp.utils.radix_sort_pairs` moves each ID along with its key. On CUDA, Warp calls CUB’s radix sort. Each radix pass groups keys using a few bits. Threads count how many keys fall in each bucket and use prefix sums of those counts to find the write positions. They move the pairs into place, preserving order within a bucket. Successive passes from low bits to high bits produce the order above. [Key packing](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L527-L558) · [Warp’s CUDA sort](https://github.com/NVIDIA/warp/blob/v1.7.0/warp/native/sort.cu#L80-L106)
+| Tile | Entries after sorting, nearest first |
+|---|---|
+| Left | Red |
+| Right | Red, blue |
 
-The sorted ID array is now `point_list = [1, 1, 0]`. In `wp_identify_tile_ranges`, one thread per sorted entry compares its tile ID with its neighbor’s. Slot 1 is where the tile changes, so it ends tile 0’s slice and starts tile 1’s. A pixel in the left tile reads `point_list[0:1]`, just red. A pixel in the right tile reads `point_list[1:3]`, red then blue. [Range kernel](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L560-L586)
+Red appears twice because pixels in either tile may need it. Both entries refer to the same Gaussian. The renderer records where each tile’s entries begin and end, so a pixel can go straight to its own list.
 
 ## Blending: one pixel, two Gaussians
 
-Take pixel `(20, 8)`. In `wp_render_gaussians`, its thread gets tile coordinates `(1, 0)` and local coordinates `(4, 8)` from `wp.tid()`. All 256 pixels in this tile read the same list, red then blue. Each thread evaluates the ellipses at its own pixel and writes its own RGB result. Within a pixel, the loop runs in depth order because each layer changes how much of the next layer shows through.
+Consider the pixel where the red and blue centers overlap. Red is in front and has 50% opacity there. It supplies half the pixel’s color, leaving half for everything behind it. Blue has 40% opacity, so it supplies 40% of that remaining half, or **20% of the whole pixel**. The last 30% comes from the background. With a black background the renderer gives RGB **(0.5, 0, 0.2)**.
 
-At this pixel we land exactly on both centers, so the Gaussian falloff is 1. I set red’s opacity to 0.5 and blue’s to 0.4. Start with black and let `T = 1` be the fraction of the background still visible.
+Now put blue in front. It gets its full 40% first. Red gets half of the remaining 60%, or 30%. The pixel is visibly bluer even though neither Gaussian changed color or opacity. This is why the renderer sorts by depth before blending.
 
-| Layer | Color added at this pixel | T left |
-|---|---|---:|
-| Red | `1.0 × 0.5 = 0.5` red | 0.5 |
-| Blue | `0.5 × 0.4 = 0.2` blue | 0.3 |
-| Black background | `0.3 × black = 0` | |
+This last kernel gives each **pixel** its own thread. All 256 pixels in the right tile can work at the same time. They read the same two names in the same order, but a pixel near the edge of the red patch sees less red than the pixel at its center. Each thread keeps its own running color and remaining visibility as it walks the list. [Pixel blending](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L404-L515)
 
-The renderer returned **RGB (0.5, 0, 0.2)**. Blue contributes 0.2 because half the pixel is already covered. If blue were in front, the same opacities would give (0.3, 0, 0.4).
+## How the Lego scene learns from a photo
 
-Away from the center, each thread computes `alpha = min(0.99, opacity × exp(−½ dᵀ Q d))`, where `d` is the pixel’s offset from the center and `Q` is the conic. Here’s the loop in pseudocode. The early exit happens *before* adding the candidate that would push `T` below the cutoff. [Pixel kernel](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L404-L515)
+For each training step, the renderer draws the scene from one of the dataset cameras. The trainer compares that image with the photo, channel by channel. Suppose our example pixel needs more blue. We already know that only 20% of blue’s color reaches that pixel. If we brighten the blue Gaussian a little, the pixel brightens by one fifth of that change. That relationship is a **gradient**. [Training loop](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/train.py#L920-L979)
 
-```python
-rgb = vec3(0.0, 0.0, 0.0)
-T = 1.0
-for gaussian_id in point_list[start:end]:
-    alpha = alpha_at_pixel(gaussian_id, x, y)
-    if alpha < 1 / 255:
-        continue
-    next_T = T * (1 - alpha)
-    if next_T < 0.0001:
-        break
-    rgb += T * alpha * color[gaussian_id]
-    T = next_T
-image[y, x] = rgb + T * background
-```
+The same Gaussian may also affect hundreds of other pixels. Each pixel’s thread works backward through its tile list and contributes to the gradient for every Gaussian it used. An **atomic add** lets threads add to the same Gaussian’s total without losing an update. The trainer uses those totals to adjust color, opacity, position, scale, and rotation before rendering another view. Where the scene needs more detail, the trainer can clone a small Gaussian or split a large one. It also removes Gaussians whose opacity falls too low. [Backward pass](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/backward.py#L608-L706) · [Parameter updates](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/optimizer.py)
 
-<details>
-<summary>Run the two-tile example from the repo root</summary>
-
-```python
-import numpy as np
-from forward import SH_C0, render_gaussians
-
-# Identity view, 90-degree field of view, clip-space w = camera-space z.
-projection = np.eye(4, dtype=np.float32)
-projection[2, 3], projection[3, 3] = 1, 0
-sh = np.zeros((2, 16, 3), dtype=np.float32)
-sh[:, 0] = (np.array([[0, 0, 1], [1, 0, 0]]) - 0.5) / SH_C0
-
-image, _, buffers = render_gaussians(
-    means3D=np.array([[1.125, 0.25, 4], [0.5625, 0.125, 2]], dtype=np.float32),
-    scales=np.array([[0.07] * 3, [0.25] * 3], dtype=np.float32),
-    rotations=np.array([[0, 0, 0, 1]] * 2, dtype=np.float32),
-    opacity=np.array([0.4, 0.5], dtype=np.float32), sh=sh, degree=0,
-    viewmatrix=np.eye(4, dtype=np.float32), projmatrix=projection,
-    campos=[0, 0, 0], background=[0, 0, 0], tan_fovx=1.0, tan_fovy=1.0,
-    image_width=32, image_height=16,
-)
-
-for name in ("point_offsets", "ranges", "point_list"):
-    print(name, buffers[name].numpy().tolist())
-print(image.numpy()[8, 20])  # [0.5, 0.0, 0.2]
-```
-
-</details>
-
-## Where the gradients go
-
-During Lego training, `loss.py` sums the absolute RGB differences from the target photo and divides by the number of color samples. The backward pixel kernel reuses the tile list, the final `T`, and the position of the last accepted entry. It walks the list in reverse. For our blue Gaussian, dividing the final `0.3` by `1 − 0.4` recovers the `0.5` visibility it had on the way in. Its color gradient from this pixel is therefore `0.5 × 0.4 = 0.2` times the incoming RGB gradient. [L1 loss](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/loss.py#L148-L176) · [Backward pixel loop](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/backward.py#L608-L706)
-
-Other pixels also saw blue. Their threads use `wp.atomic_add` to sum their contributions into the same Gaussian’s gradient. That shared write is where atomics matter. In the forward pass, each pixel thread had its own RGB accumulator. The remaining backward kernels carry these gradients through projection and shading, and Adam updates the Gaussian parameters. Periodically the trainer clones small Gaussians or splits large ones where gradients are high, and prunes ones with low opacity. [Optimizer and densification](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/optimizer.py)
-
-The renderer and its backward pass follow the original 3DGS implementation. The clone, split, and prune code draws on Gaussian Splatting Lightning. [Original 3DGS paper](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) · [Reference renderer](https://github.com/graphdeco-inria/gaussian-splatting) · [Gaussian Splatting Lightning](https://github.com/yzslab/gaussian-splatting-lightning)
+The rendering and gradient calculations follow the original 3D Gaussian Splatting implementation. The rules for adding and removing Gaussians draw on Gaussian Splatting Lightning. [Original paper](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) · [Reference renderer](https://github.com/graphdeco-inria/gaussian-splatting) · [Gaussian Splatting Lightning](https://github.com/yzslab/gaussian-splatting-lightning)
