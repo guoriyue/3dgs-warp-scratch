@@ -11,7 +11,14 @@ I wrote a renderer in NVIDIA Warp to draw those blobs. The simplest demo in the 
 
 ## Where does each blob land?
 
-I tried a smaller scene with just two blobs, one red and one blue. Seen through the camera, each looks like a soft oval. Red sits closer to the camera, but their centers land on the same pixel.
+The scene is made of 3D Gaussians. The grid is on the camera image. Move the camera and the blobs stay in place, but their projections can move from one tile to another.
+
+I rendered two blobs on the same line of sight. Both centers land at pixel (20, 8), with red in front of blue.
+
+<figure id="gaussian-tile-chart">
+<a href="https://guoriyue.github.io/projects/gaussian-projection-tiles.png"><img src="https://guoriyue.github.io/projects/gaussian-projection-tiles.png" width="610" alt="Two 3D Gaussians project onto two screen tiles. Blue needs one entry and red needs two. The running totals are 1 and 3, so blue writes slot 0 and red writes slots 1 and 2. After sorting, the left tile draws red and the right tile draws red, then blue." loading="lazy" /></a>
+<figcaption>The outlines show which tiles the renderer needs to check. Inside each outline, the color fades away from the center.</figcaption>
+</figure>
 
 The GPU starts by giving each blob its own thread. Each thread finds where its oval falls on the image and which 16-by-16-pixel tiles it reaches. My test image has just two tiles, side by side. Blue fits on the right. Red is wider and reaches into both. That means every pixel on the left can skip blue entirely. [How the renderer finds the tiles](https://github.com/guoriyue/3dgs-warp-scratch/blob/752b4da13b5e4aa9d7139d0d2df2ca9e9503f7eb/forward.py#L243-L382)
 
